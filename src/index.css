@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", Georgia, serif;
+  --font-sans: "Space Grotesk", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html {
+    background-color: #0c0a09;
+    color: #f5efe6;
+    font-family: var(--font-sans);
+  }
+
+  body {
+    min-height: 100vh;
+    background:
+      radial-gradient(circle at 10% 0%, rgba(52, 211, 153, 0.065), transparent 36%),
+      radial-gradient(circle at 90% 4%, rgba(249, 115, 22, 0.065), transparent 35%),
+      radial-gradient(circle at 15% 100%, rgba(245, 158, 11, 0.055), transparent 40%),
+      radial-gradient(circle at 86% 96%, rgba(56, 189, 248, 0.06), transparent 38%),
+      #0c0a09;
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #362f2a #120f0d;
+  }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: #120f0d;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: #362f2a;
+    border-radius: 9999px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

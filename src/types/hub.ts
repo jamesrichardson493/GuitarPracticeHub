@@ -8,14 +8,16 @@ export type LaunchMode = 'auto' | 'github-pages' | 'local-dev';
 
 export type HubView = 'dashboard' | 'stack' | 'activity' | 'studio';
 
+export type ImportMode = 'merge' | 'replace';
+
 export interface PracticeAppConfig {
   id: AppId;
   name: string;
   discipline: string;
   tagline: string;
   storageKey: string;
-  totalRoutines: number;
-  totalExercises: number;
+  totalModules: number;
+  totalLessons: number;
   pillars: string[];
   highlights: string;
   localMountPath: string;
@@ -36,6 +38,7 @@ export interface UnifiedSession {
   dateKey: string;
   durationMinutes: number;
   peakBpm: number;
+  completedFull?: boolean;
   rating?: string;
 }
 
@@ -44,8 +47,10 @@ export interface AppTelemetry {
   hasData: boolean;
   totalMinutes: number;
   totalSessions: number;
-  completedRoutines: number;
-  totalRoutines: number;
+  completedLessons: number;
+  totalLessons: number;
+  favoriteLessons: number;
+  streakDays: number;
   peakBpm: number;
   lastPracticedDateKey: string | null;
   practicedToday: boolean;
@@ -63,8 +68,8 @@ export interface UnifiedDashboardStats {
   totalMinutes: number;
   totalSessions: number;
   unifiedStreakDays: number;
-  completedRoutines: number;
-  totalRoutines: number;
+  completedLessons: number;
+  totalLessons: number;
   recentSessions: UnifiedSession[];
   recommendation: ParetoRecommendation;
   practicedTodayIds: AppId[];
@@ -88,6 +93,21 @@ export interface UnifiedBackupBundle {
   exportedAt: string;
   apps: Partial<Record<AppId, unknown>>;
   hubState?: HubState;
+}
+
+export interface StudioImportDelta {
+  appId: AppId;
+  addedCompleted: number;
+  addedSessions: number;
+  improvedBests: number;
+  totalCompleted: number;
+  mode: ImportMode;
+}
+
+export interface ImportBackupResult {
+  sourceKind: 'unified-hub' | 'single-studio';
+  deltas: StudioImportDelta[];
+  restoredHub: HubState | null;
 }
 
 export interface StorageLike {

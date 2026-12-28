@@ -3,15 +3,43 @@ import type {
   AppId,
   AppTelemetry,
   HubState,
+  ImportBackupResult,
+  ImportMode,
   ParetoRecommendation,
   StorageLike,
+  StudioImportDelta,
   UnifiedBackupBundle,
   UnifiedDashboardStats,
   UnifiedSession,
 } from '../types/hub';
-import { HUB_STORAGE_KEY, validateHubState } from './hubStorage';
+import { HUB_STORAGE_KEY, VALID_APP_IDS, validateHubState } from './hubStorage';
 
 const DATE_KEY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const STAGE_SUFFIXES_LOWER = ['s1', 's2', 's3', 's4'] as const;
+const STAGE_SUFFIXES_UPPER = ['S1', 'S2', 'S3', 'S4'] as const;
+
+interface NormalizedSession {
+  id: string;
+  lessonId: string;
+  dateIso: string;
+  timestamp: number;
+  durationSec: number;
+  maxBpm: number;
+  completedFull: boolean;
+  rating?: string;
+}
+
+export interface NormalizedStudioProgress {
+  personalBests: Record<string, number>;
+  completedLessonIds: string[];
+  favoriteLessonIds: string[];
+  totalPracticeSec: number;
+  sessions: NormalizedSession[];
+  streakDays: number;
+  lastPracticeDate: string | null;
+  preferences?: Record<string, unknown>;
+  version?: number;
+}
 
 export function toLocalDateKey(dateOrIso: Date | string): string {
   if (typeof dateOrIso === 'string') {
@@ -59,6 +87,473 @@ function safeParseJson(raw: string | null): Record<string, unknown> | null {
   }
 }
 
+function isFiniteNonNeg(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isStageId(id: string): boolean {
+  return /-s[1-4]$/i.test(id);
+}
+
+function normalizeLegacyId(appId: AppId, rawId: string): string {
+  if (appId === 'thumbforge') {
+    const lower = rawId.toLowerCase();
+    return isStageId(lower) ? lower : `${lower}-s1`;
+  }
+  const upper = appId === 'pentatonictarget' ? rawId.toUpperCase() : rawId;
+  return isStageId(upper) ? upper : `${upper}-S1`;
+}
+
+function expandLegacyParentId(appId: AppId, rawId: string): string[] {
+  if (appId === 'thumbforge') {
+    const lower = rawId.toLowerCase();
+    if (isStageId(lower)) return [lower];
+    return STAGE_SUFFIXES_LOWER.map((s) => `${lower}-${s}`);
+  }
+  const upper = appId === 'pentatonictarget' ? rawId.toUpperCase() : rawId;
+  if (isStageId(upper)) return [upper];
+  return STAGE_SUFFIXES_UPPER.map((s) => `${upper}-${s}`);
+}
+
+function expandLegacyList(appId: AppId, list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    out.push(...expandLegacyParentId(appId, item));
+  }
+  return Array.from(new Set(out));
+}
+
+function computeStreakEndingAt(dateKeys: Set<string>, endDate: string | null): number {
+  if (!endDate || !DATE_KEY_REGEX.test(endDate)) return 0;
+  const valid = new Set(Array.from(dateKeys).filter((k) => DATE_KEY_REGEX.test(k)));
+  if (!valid.has(endDate)) return 0;
+  const cursor = parseDateKeyLocal(endDate);
+  let streak = 0;
+  while (valid.has(toLocalDateKey(cursor))) {
+    streak += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
+}
+
+function sessionDedupKey(s: NormalizedSession): string {
+  return s.id && s.id.trim() !== '' ? s.id : `${s.lessonId}|${s.timestamp}`;
+}
+
+export function normalizeStudioPayload(
+  appId: AppId,
+  obj: Record<string, unknown>
+): NormalizedStudioProgress {
+  // Completed lessons: only expand legacy routine fields when completedLessonIds is absent
+  let completedLessonIds: string[];
+  if (Array.isArray(obj.completedLessonIds)) {
+    completedLessonIds = Array.from(
+      new Set(obj.completedLessonIds.filter((x): x is string => typeof x === 'string' && x !== ''))
+    );
+  } else {
+    const expanded = new Set<string>(expandLegacyList(appId, obj.completedRoutineIds));
+    // ThumbForge legacy routines map
+    if (obj.routines && typeof obj.routines === 'object' && !Array.isArray(obj.routines)) {
+      for (const [id, val] of Object.entries(obj.routines as Record<string, unknown>)) {
+        if (val && typeof val === 'object') {
+          const count = (val as Record<string, unknown>).completedCount;
+          if (isFiniteNonNeg(count) && count > 0) {
+            for (const child of expandLegacyParentId(appId, id)) expanded.add(child);
+          }
+        }
+      }
+    }
+    // PentatonicTarget legacy records map
+    if (obj.records && typeof obj.records === 'object' && !Array.isArray(obj.records)) {
+      for (const [id, val] of Object.entries(obj.records as Record<string, unknown>)) {
+        if (val && typeof val === 'object') {
+          const count = (val as Record<string, unknown>).completedCount;
+          if (isFiniteNonNeg(count) && count > 0) {
+            for (const child of expandLegacyParentId(appId, id)) expanded.add(child);
+          }
+        }
+      }
+    }
+    // FlatpickForge legacy sessions with rating
+    if (appId === 'flatpickforge' && Array.isArray(obj.sessions)) {
+      for (const s of obj.sessions) {
+        if (!s || typeof s !== 'object') continue;
+        const rec = s as Record<string, unknown>;
+        if (typeof rec.routineId === 'string' && rec.rating !== 'needs-work') {
+          for (const child of expandLegacyParentId(appId, rec.routineId)) expanded.add(child);
+        }
+      }
+    }
+    completedLessonIds = Array.from(expanded);
+  }
+
+  // Favorite lessons
+  let favoriteLessonIds: string[];
+  if (Array.isArray(obj.favoriteLessonIds)) {
+    favoriteLessonIds = Array.from(
+      new Set(obj.favoriteLessonIds.filter((x): x is string => typeof x === 'string' && x !== ''))
+    );
+  } else {
+    const favs = new Set<string>();
+    for (const src of [obj.favoriteRoutineIds, obj.favorites]) {
+      if (!Array.isArray(src)) continue;
+      for (const id of src) {
+        if (typeof id === 'string' && id.trim()) {
+          favs.add(normalizeLegacyId(appId, id));
+        }
+      }
+    }
+    if (obj.records && typeof obj.records === 'object' && !Array.isArray(obj.records)) {
+      for (const [id, val] of Object.entries(obj.records as Record<string, unknown>)) {
+        if (val && typeof val === 'object' && (val as Record<string, unknown>).favorite) {
+          favs.add(normalizeLegacyId(appId, id));
+        }
+      }
+    }
+    favoriteLessonIds = Array.from(favs);
+  }
+
+  // Personal bests
+  const personalBests: Record<string, number> = {};
+  if (obj.personalBests && typeof obj.personalBests === 'object' && !Array.isArray(obj.personalBests)) {
+    for (const [k, v] of Object.entries(obj.personalBests as Record<string, unknown>)) {
+      if (isFiniteNonNeg(v) && v > 0) {
+        personalBests[k] = Math.max(personalBests[k] ?? 0, Math.round(v));
+      }
+    }
+  }
+  if (obj.routines && typeof obj.routines === 'object' && !Array.isArray(obj.routines)) {
+    for (const val of Object.values(obj.routines as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object') continue;
+      const stageMap = (val as Record<string, unknown>).stageBestBpm;
+      if (stageMap && typeof stageMap === 'object' && !Array.isArray(stageMap)) {
+        for (const [sid, bpm] of Object.entries(stageMap as Record<string, unknown>)) {
+          if (isFiniteNonNeg(bpm) && bpm > 0) {
+            personalBests[sid] = Math.max(personalBests[sid] ?? 0, Math.round(bpm));
+          }
+        }
+      }
+    }
+  }
+  if (obj.records && typeof obj.records === 'object' && !Array.isArray(obj.records)) {
+    for (const [id, val] of Object.entries(obj.records as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object') continue;
+      const bpm = (val as Record<string, unknown>).bestBpm;
+      if (isFiniteNonNeg(bpm) && bpm > 0) {
+        const key = normalizeLegacyId(appId, id);
+        personalBests[key] = Math.max(personalBests[key] ?? 0, Math.round(bpm));
+      }
+    }
+  }
+
+  // Sessions
+  const rawSessions: unknown[] = Array.isArray(obj.sessions)
+    ? obj.sessions
+    : Array.isArray(obj.recentSessions)
+      ? obj.recentSessions
+      : [];
+
+  const sessions: NormalizedSession[] = [];
+  for (const item of rawSessions) {
+    if (!item || typeof item !== 'object') continue;
+    const s = item as Record<string, unknown>;
+    const lessonId =
+      typeof s.lessonId === 'string' && s.lessonId
+        ? s.lessonId
+        : typeof s.routineId === 'string' && s.routineId
+          ? normalizeLegacyId(appId, s.routineId)
+          : '';
+    if (!lessonId) continue;
+
+    const completedAt = typeof s.completedAt === 'string' ? s.completedAt : '';
+    const dateIso =
+      typeof s.dateIso === 'string' && DATE_KEY_REGEX.test(s.dateIso)
+        ? s.dateIso
+        : completedAt
+          ? toLocalDateKey(completedAt)
+          : typeof s.timestamp === 'number' && Number.isFinite(s.timestamp) && s.timestamp > 0
+            ? toLocalDateKey(new Date(s.timestamp))
+            : '';
+
+    const timestamp =
+      typeof s.timestamp === 'number' && Number.isFinite(s.timestamp)
+        ? s.timestamp
+        : completedAt
+          ? Date.parse(completedAt) || 0
+          : dateIso
+            ? parseDateKeyLocal(dateIso).getTime()
+            : 0;
+
+    const durationSec = isFiniteNonNeg(s.durationSec)
+      ? Math.floor(s.durationSec)
+      : isFiniteNonNeg(s.durationSeconds)
+        ? Math.floor(s.durationSeconds)
+        : 0;
+
+    const maxBpm = isFiniteNonNeg(s.maxBpm)
+      ? Math.round(s.maxBpm)
+      : isFiniteNonNeg(s.peakBpm)
+        ? Math.round(s.peakBpm)
+        : 0;
+
+    const completedFull =
+      typeof s.completedFull === 'boolean'
+        ? s.completedFull
+        : s.rating !== undefined
+          ? s.rating !== 'needs-work'
+          : Boolean(completedAt);
+
+    sessions.push({
+      id: typeof s.id === 'string' && s.id ? s.id : `${lessonId}-${timestamp}`,
+      lessonId,
+      dateIso,
+      timestamp,
+      durationSec,
+      maxBpm,
+      completedFull,
+      rating: typeof s.rating === 'string' ? s.rating : undefined,
+    });
+  }
+
+  sessions.sort((a, b) => {
+    if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
+    return b.dateIso.localeCompare(a.dateIso);
+  });
+
+  const sessionDurationSum = sessions.reduce((sum, s) => sum + s.durationSec, 0);
+  const totalPracticeSec = isFiniteNonNeg(obj.totalPracticeSec)
+    ? Math.floor(obj.totalPracticeSec)
+    : isFiniteNonNeg(obj.totalMinutes)
+      ? Math.floor(obj.totalMinutes * 60)
+      : sessionDurationSum;
+
+  const dateKeys = new Set<string>();
+  if (typeof obj.lastPracticeDate === 'string') {
+    const k = toLocalDateKey(obj.lastPracticeDate);
+    if (k) dateKeys.add(k);
+  }
+  for (const s of sessions) {
+    if (s.dateIso) dateKeys.add(s.dateIso);
+  }
+  if (obj.records && typeof obj.records === 'object' && !Array.isArray(obj.records)) {
+    for (const val of Object.values(obj.records as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object') continue;
+      const iso = (val as Record<string, unknown>).lastPracticedIso;
+      if (typeof iso === 'string') {
+        const k = toLocalDateKey(iso);
+        if (k) dateKeys.add(k);
+      }
+    }
+  }
+  if (obj.routines && typeof obj.routines === 'object' && !Array.isArray(obj.routines)) {
+    for (const val of Object.values(obj.routines as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object') continue;
+      const iso = (val as Record<string, unknown>).lastPracticedAt;
+      if (typeof iso === 'string') {
+        const k = toLocalDateKey(iso);
+        if (k) dateKeys.add(k);
+      }
+    }
+  }
+
+  const validDates = Array.from(dateKeys)
+    .filter((k) => DATE_KEY_REGEX.test(k))
+    .sort();
+  const lastPracticeDate = validDates.length > 0 ? validDates[validDates.length - 1] : null;
+
+  const streakDays = isFiniteNonNeg(obj.streakDays)
+    ? Math.floor(obj.streakDays)
+    : isFiniteNonNeg(obj.currentStreak)
+      ? Math.floor(obj.currentStreak)
+      : computeStreakEndingAt(dateKeys, lastPracticeDate);
+
+  const normalized: NormalizedStudioProgress = {
+    personalBests,
+    completedLessonIds,
+    favoriteLessonIds,
+    totalPracticeSec,
+    sessions: sessions.slice(0, 120),
+    streakDays,
+    lastPracticeDate,
+  };
+
+  if (appId === 'flatpickforge' && obj.preferences && typeof obj.preferences === 'object') {
+    normalized.preferences = { ...(obj.preferences as Record<string, unknown>) };
+  }
+  if (appId === 'pentatonictarget') {
+    normalized.version = 1;
+  }
+
+  return normalized;
+}
+
+function toSerializableStudioPayload(
+  appId: AppId,
+  data: NormalizedStudioProgress
+): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    personalBests: data.personalBests,
+    completedLessonIds: data.completedLessonIds,
+    favoriteLessonIds: data.favoriteLessonIds,
+    totalPracticeSec: data.totalPracticeSec,
+    sessions: data.sessions.map((s) => ({
+      id: s.id,
+      lessonId: s.lessonId,
+      dateIso: s.dateIso,
+      timestamp: s.timestamp,
+      durationSec: s.durationSec,
+      maxBpm: s.maxBpm,
+      completedFull: s.completedFull,
+    })),
+    streakDays: data.streakDays,
+    lastPracticeDate: data.lastPracticeDate,
+  };
+  if (appId === 'pentatonictarget') {
+    base.version = 1;
+  }
+  if (appId === 'flatpickforge' && data.preferences) {
+    base.preferences = data.preferences;
+  }
+  return base;
+}
+
+function emptyNormalized(appId: AppId): NormalizedStudioProgress {
+  return {
+    personalBests: {},
+    completedLessonIds: [],
+    favoriteLessonIds: [],
+    totalPracticeSec: 0,
+    sessions: [],
+    streakDays: 0,
+    lastPracticeDate: null,
+    ...(appId === 'pentatonictarget' ? { version: 1 } : {}),
+  };
+}
+
+export function mergeNormalizedStudioPayload(
+  appId: AppId,
+  existingObj: Record<string, unknown> | null,
+  incomingObj: Record<string, unknown>
+): { merged: NormalizedStudioProgress; delta: StudioImportDelta } {
+  const existing = existingObj ? normalizeStudioPayload(appId, existingObj) : emptyNormalized(appId);
+  const incoming = normalizeStudioPayload(appId, incomingObj);
+
+  const prevCompletedSet = new Set(existing.completedLessonIds);
+  const completedSet = new Set([...existing.completedLessonIds, ...incoming.completedLessonIds]);
+  const completedLessonIds = Array.from(completedSet);
+  const addedCompleted = completedLessonIds.length - prevCompletedSet.size;
+
+  const favoriteLessonIds = Array.from(
+    new Set([...existing.favoriteLessonIds, ...incoming.favoriteLessonIds])
+  );
+
+  const personalBests: Record<string, number> = {};
+  let improvedBests = 0;
+  for (const [key, val] of Object.entries(existing.personalBests)) {
+    if (isFiniteNonNeg(val) && val > 0) personalBests[key] = Math.round(val);
+  }
+  for (const [key, val] of Object.entries(incoming.personalBests)) {
+    if (isFiniteNonNeg(val) && val > 0) {
+      const rounded = Math.round(val);
+      const prev = personalBests[key] ?? 0;
+      if (rounded > prev) {
+        if (prev > 0) improvedBests += 1;
+        personalBests[key] = rounded;
+      }
+    }
+  }
+
+  const sessionMap = new Map<string, NormalizedSession>();
+  const existingKeys = new Set<string>();
+  for (const s of existing.sessions) {
+    const k = sessionDedupKey(s);
+    existingKeys.add(k);
+    sessionMap.set(k, s);
+  }
+
+  let addedSessions = 0;
+  let addedSec = 0;
+  for (const s of incoming.sessions) {
+    const k = sessionDedupKey(s);
+    const prev = sessionMap.get(k);
+    if (!prev) {
+      sessionMap.set(k, s);
+      if (!existingKeys.has(k)) {
+        addedSessions += 1;
+        addedSec += Math.max(0, Math.floor(s.durationSec));
+      }
+    } else {
+      sessionMap.set(k, {
+        ...prev,
+        durationSec: Math.max(prev.durationSec, s.durationSec),
+        maxBpm: Math.max(prev.maxBpm, s.maxBpm),
+        completedFull: prev.completedFull || s.completedFull,
+        timestamp: Math.max(prev.timestamp, s.timestamp),
+        dateIso: prev.dateIso >= s.dateIso ? prev.dateIso : s.dateIso,
+      });
+    }
+  }
+
+  const sessions = Array.from(sessionMap.values())
+    .sort((a, b) => {
+      if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
+      return b.dateIso.localeCompare(a.dateIso);
+    })
+    .slice(0, 120);
+
+  const totalPracticeSec = Math.max(
+    existing.totalPracticeSec + addedSec,
+    incoming.totalPracticeSec
+  );
+
+  const dateKeys = new Set<string>();
+  if (existing.lastPracticeDate) dateKeys.add(existing.lastPracticeDate);
+  if (incoming.lastPracticeDate) dateKeys.add(incoming.lastPracticeDate);
+  for (const s of sessionMap.values()) {
+    if (s.dateIso) dateKeys.add(s.dateIso);
+  }
+  const validDates = Array.from(dateKeys)
+    .filter((k) => DATE_KEY_REGEX.test(k))
+    .sort();
+  const lastPracticeDate = validDates.length > 0 ? validDates[validDates.length - 1] : null;
+  const computedStreak = computeStreakEndingAt(dateKeys, lastPracticeDate);
+  const streakDays = Math.max(existing.streakDays, incoming.streakDays, computedStreak);
+
+  const merged: NormalizedStudioProgress = {
+    personalBests,
+    completedLessonIds,
+    favoriteLessonIds,
+    totalPracticeSec,
+    sessions,
+    streakDays,
+    lastPracticeDate,
+  };
+
+  if (appId === 'flatpickforge' && (existing.preferences || incoming.preferences)) {
+    merged.preferences = {
+      ...(incoming.preferences ?? {}),
+      ...(existing.preferences ?? {}),
+    };
+  }
+  if (appId === 'pentatonictarget') {
+    merged.version = 1;
+  }
+
+  return {
+    merged,
+    delta: {
+      appId,
+      addedCompleted,
+      addedSessions,
+      improvedBests,
+      totalCompleted: completedLessonIds.length,
+      mode: 'merge',
+    },
+  };
+}
+
 function emptyTelemetry(appId: AppId): AppTelemetry {
   const app = getAppById(appId);
   return {
@@ -66,8 +561,10 @@ function emptyTelemetry(appId: AppId): AppTelemetry {
     hasData: false,
     totalMinutes: 0,
     totalSessions: 0,
-    completedRoutines: 0,
-    totalRoutines: app.totalRoutines,
+    completedLessons: 0,
+    totalLessons: app.totalLessons,
+    favoriteLessons: 0,
+    streakDays: 0,
     peakBpm: 0,
     lastPracticedDateKey: null,
     practicedToday: false,
@@ -76,363 +573,70 @@ function emptyTelemetry(appId: AppId): AppTelemetry {
   };
 }
 
-function latestDateKey(keys: Iterable<string>): string | null {
-  let latest: string | null = null;
-  for (const key of keys) {
-    if (!DATE_KEY_REGEX.test(key)) continue;
-    if (!latest || key > latest) {
-      latest = key;
-    }
-  }
-  return latest;
-}
-
-function isFinitePositive(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
-}
-
-function finalizeTelemetry(
+export function parseStudioProgress(
   appId: AppId,
-  data: {
-    hasData: boolean;
-    totalMinutes: number;
-    totalSessions: number;
-    completedRoutines: number;
-    peakBpm: number;
-    dateKeys: Set<string>;
-    recentSessions: UnifiedSession[];
-  },
-  todayKey: string
+  raw: string | null,
+  now = new Date()
 ): AppTelemetry {
   const app = getAppById(appId);
-  const practiceDateKeys = Array.from(data.dateKeys)
+  const todayKey = toLocalDateKey(now);
+  const obj = safeParseJson(raw);
+  if (!obj) return emptyTelemetry(appId);
+
+  const data = normalizeStudioPayload(appId, obj);
+
+  const dateKeys = new Set<string>();
+  if (data.lastPracticeDate && DATE_KEY_REGEX.test(data.lastPracticeDate)) {
+    dateKeys.add(data.lastPracticeDate);
+  }
+
+  let peakBpm = 0;
+  for (const bpm of Object.values(data.personalBests)) {
+    if (bpm > peakBpm) peakBpm = bpm;
+  }
+
+  const recentSessions: UnifiedSession[] = data.sessions.map((s) => {
+    if (s.dateIso && DATE_KEY_REGEX.test(s.dateIso)) {
+      dateKeys.add(s.dateIso);
+    }
+    if (s.maxBpm > peakBpm) peakBpm = s.maxBpm;
+
+    return {
+      id: `${appId}-${s.id}`,
+      appId,
+      appName: app.name,
+      accentHex: app.accentHex,
+      label: s.lessonId,
+      timestampMs: s.timestamp,
+      dateKey: s.dateIso,
+      durationMinutes: s.durationSec > 0 ? Math.max(1, Math.round(s.durationSec / 60)) : 0,
+      peakBpm: s.maxBpm,
+      completedFull: s.completedFull,
+      rating: s.rating,
+    };
+  });
+
+  const practiceDateKeys = Array.from(dateKeys)
     .filter((k) => DATE_KEY_REGEX.test(k))
     .sort();
-  const lastPracticedDateKey = latestDateKey(practiceDateKeys);
+  const lastPracticedDateKey =
+    practiceDateKeys.length > 0 ? practiceDateKeys[practiceDateKeys.length - 1] : null;
 
   return {
     appId,
-    hasData: data.hasData,
-    totalMinutes: Math.max(0, Math.round(data.totalMinutes)),
-    totalSessions: Math.max(0, Math.round(data.totalSessions)),
-    completedRoutines: Math.min(app.totalRoutines, Math.max(0, Math.round(data.completedRoutines))),
-    totalRoutines: app.totalRoutines,
-    peakBpm: Math.max(0, Math.round(data.peakBpm)),
+    hasData: true,
+    totalMinutes: Math.round(data.totalPracticeSec / 60),
+    totalSessions: data.sessions.length,
+    completedLessons: Math.min(app.totalLessons, data.completedLessonIds.length),
+    totalLessons: app.totalLessons,
+    favoriteLessons: data.favoriteLessonIds.length,
+    streakDays: data.streakDays,
+    peakBpm: Math.round(peakBpm),
     lastPracticedDateKey,
     practicedToday: practiceDateKeys.includes(todayKey),
     practiceDateKeys,
-    recentSessions: data.recentSessions,
+    recentSessions,
   };
-}
-
-export function parseThumbForge(raw: string | null, now = new Date()): AppTelemetry {
-  const app = getAppById('thumbforge');
-  const todayKey = toLocalDateKey(now);
-  const obj = safeParseJson(raw);
-  if (!obj) return emptyTelemetry('thumbforge');
-
-  const dateKeys = new Set<string>();
-  const recentSessions: UnifiedSession[] = [];
-  let completedRoutines = 0;
-  let peakBpm = 0;
-
-  if (typeof obj.lastPracticeDate === 'string') {
-    const k = toLocalDateKey(obj.lastPracticeDate);
-    if (k) dateKeys.add(k);
-  }
-
-  if (obj.routines && typeof obj.routines === 'object' && !Array.isArray(obj.routines)) {
-    for (const val of Object.values(obj.routines as Record<string, unknown>)) {
-      if (!val || typeof val !== 'object') continue;
-      const rec = val as Record<string, unknown>;
-      if (isFinitePositive(rec.completedCount) && rec.completedCount > 0) {
-        completedRoutines += 1;
-      }
-      if (isFinitePositive(rec.bestBpm) && rec.bestBpm > peakBpm) {
-        peakBpm = rec.bestBpm;
-      }
-      if (typeof rec.lastPracticedAt === 'string') {
-        const k = toLocalDateKey(rec.lastPracticedAt);
-        if (k) dateKeys.add(k);
-      }
-    }
-  }
-
-  if (Array.isArray(obj.recentSessions)) {
-    for (const item of obj.recentSessions) {
-      if (!item || typeof item !== 'object') continue;
-      const s = item as Record<string, unknown>;
-      const completedAt = typeof s.completedAt === 'string' ? s.completedAt : '';
-      const ts = completedAt ? new Date(completedAt).getTime() : 0;
-      const dateKey = completedAt ? toLocalDateKey(completedAt) : '';
-      if (dateKey) dateKeys.add(dateKey);
-
-      const bpm = isFinitePositive(s.peakBpm) ? s.peakBpm : 0;
-      if (bpm > peakBpm) peakBpm = bpm;
-
-      const durationSec = isFinitePositive(s.durationSeconds) ? s.durationSeconds : 600;
-      const code = typeof s.routineCode === 'string' ? s.routineCode : '';
-      const title = typeof s.routineTitle === 'string' ? s.routineTitle : 'Routine';
-      const label = code ? `${code} · ${title}` : title;
-
-      recentSessions.push({
-        id: `thumbforge-${typeof s.id === 'string' ? s.id : `${ts}-${label}`}`,
-        appId: 'thumbforge',
-        appName: app.name,
-        accentHex: app.accentHex,
-        label,
-        timestampMs: Number.isFinite(ts) ? ts : 0,
-        dateKey,
-        durationMinutes: Math.max(1, Math.round(durationSec / 60)),
-        peakBpm: Math.round(bpm),
-      });
-    }
-  }
-
-  const totalMinutes = isFinitePositive(obj.totalMinutes) ? obj.totalMinutes : 0;
-  const totalSessions = isFinitePositive(obj.totalSessions)
-    ? obj.totalSessions
-    : recentSessions.length;
-
-  return finalizeTelemetry(
-    'thumbforge',
-    {
-      hasData: true,
-      totalMinutes,
-      totalSessions,
-      completedRoutines,
-      peakBpm,
-      dateKeys,
-      recentSessions,
-    },
-    todayKey
-  );
-}
-
-export function parseFunkPocket(raw: string | null, now = new Date()): AppTelemetry {
-  const app = getAppById('funkpocket');
-  const todayKey = toLocalDateKey(now);
-  const obj = safeParseJson(raw);
-  if (!obj) return emptyTelemetry('funkpocket');
-
-  const dateKeys = new Set<string>();
-  const recentSessions: UnifiedSession[] = [];
-  let peakBpm = 0;
-
-  if (typeof obj.lastPracticeDate === 'string') {
-    const k = toLocalDateKey(obj.lastPracticeDate);
-    if (k) dateKeys.add(k);
-  }
-
-  if (obj.personalBests && typeof obj.personalBests === 'object' && !Array.isArray(obj.personalBests)) {
-    for (const val of Object.values(obj.personalBests as Record<string, unknown>)) {
-      if (isFinitePositive(val) && val > peakBpm) {
-        peakBpm = val;
-      }
-    }
-  }
-
-  const completedRoutines = Array.isArray(obj.completedRoutineIds)
-    ? new Set(obj.completedRoutineIds.filter((x): x is string => typeof x === 'string')).size
-    : 0;
-
-  if (Array.isArray(obj.sessions)) {
-    for (const item of obj.sessions) {
-      if (!item || typeof item !== 'object') continue;
-      const s = item as Record<string, unknown>;
-      const rawDate =
-        typeof s.dateIso === 'string' && s.dateIso
-          ? s.dateIso
-          : typeof s.timestamp === 'number'
-            ? new Date(s.timestamp)
-            : '';
-      const dateKey = rawDate ? toLocalDateKey(rawDate) : '';
-      if (dateKey) dateKeys.add(dateKey);
-
-      const ts =
-        typeof s.timestamp === 'number' && Number.isFinite(s.timestamp)
-          ? s.timestamp
-          : dateKey
-            ? parseDateKeyLocal(dateKey).getTime()
-            : 0;
-
-      const bpm = isFinitePositive(s.maxBpm) ? s.maxBpm : 0;
-      if (bpm > peakBpm) peakBpm = bpm;
-
-      const durationSec = isFinitePositive(s.durationSec) ? s.durationSec : 0;
-      const routineId = typeof s.routineId === 'string' ? s.routineId : 'Funk Routine';
-
-      recentSessions.push({
-        id: `funkpocket-${typeof s.id === 'string' ? s.id : `${ts}-${routineId}`}`,
-        appId: 'funkpocket',
-        appName: app.name,
-        accentHex: app.accentHex,
-        label: routineId,
-        timestampMs: ts,
-        dateKey,
-        durationMinutes: durationSec > 0 ? Math.max(1, Math.round(durationSec / 60)) : 0,
-        peakBpm: Math.round(bpm),
-      });
-    }
-  }
-
-  const totalPracticeSec = isFinitePositive(obj.totalPracticeSec) ? obj.totalPracticeSec : 0;
-  const totalMinutes = Math.round(totalPracticeSec / 60);
-  const totalSessions = Array.isArray(obj.sessions) ? obj.sessions.length : 0;
-
-  return finalizeTelemetry(
-    'funkpocket',
-    {
-      hasData: true,
-      totalMinutes,
-      totalSessions,
-      completedRoutines,
-      peakBpm,
-      dateKeys,
-      recentSessions,
-    },
-    todayKey
-  );
-}
-
-export function parseFlatpickForge(raw: string | null, now = new Date()): AppTelemetry {
-  const app = getAppById('flatpickforge');
-  const todayKey = toLocalDateKey(now);
-  const obj = safeParseJson(raw);
-  if (!obj) return emptyTelemetry('flatpickforge');
-
-  const dateKeys = new Set<string>();
-  const recentSessions: UnifiedSession[] = [];
-  const routineIds = new Set<string>();
-  let totalSec = 0;
-  let peakBpm = 0;
-
-  if (obj.personalBests && typeof obj.personalBests === 'object' && !Array.isArray(obj.personalBests)) {
-    for (const [routineId, val] of Object.entries(obj.personalBests as Record<string, unknown>)) {
-      routineIds.add(routineId);
-      if (isFinitePositive(val) && val > peakBpm) {
-        peakBpm = val;
-      }
-    }
-  }
-
-  if (Array.isArray(obj.sessions)) {
-    for (const item of obj.sessions) {
-      if (!item || typeof item !== 'object') continue;
-      const s = item as Record<string, unknown>;
-      const routineId = typeof s.routineId === 'string' ? s.routineId : 'Flatpick Routine';
-      routineIds.add(routineId);
-
-      const durationSec = isFinitePositive(s.durationSeconds) ? s.durationSeconds : 0;
-      totalSec += durationSec;
-
-      const bpm = isFinitePositive(s.peakBpm) ? s.peakBpm : 0;
-      if (bpm > peakBpm) peakBpm = bpm;
-
-      const completedAt = typeof s.completedAt === 'string' ? s.completedAt : '';
-      const ts = completedAt ? new Date(completedAt).getTime() : 0;
-      const dateKey = completedAt ? toLocalDateKey(completedAt) : '';
-      if (dateKey) dateKeys.add(dateKey);
-
-      recentSessions.push({
-        id: `flatpickforge-${typeof s.id === 'string' ? s.id : `${ts}-${routineId}`}`,
-        appId: 'flatpickforge',
-        appName: app.name,
-        accentHex: app.accentHex,
-        label: routineId,
-        timestampMs: Number.isFinite(ts) ? ts : 0,
-        dateKey,
-        durationMinutes: durationSec > 0 ? Math.max(1, Math.round(durationSec / 60)) : 0,
-        peakBpm: Math.round(bpm),
-        rating: typeof s.rating === 'string' ? s.rating : undefined,
-      });
-    }
-  }
-
-  const totalSessions = Array.isArray(obj.sessions) ? obj.sessions.length : 0;
-
-  return finalizeTelemetry(
-    'flatpickforge',
-    {
-      hasData: true,
-      totalMinutes: Math.round(totalSec / 60),
-      totalSessions,
-      completedRoutines: routineIds.size,
-      peakBpm,
-      dateKeys,
-      recentSessions,
-    },
-    todayKey
-  );
-}
-
-export function parsePentatonicTarget(raw: string | null, now = new Date()): AppTelemetry {
-  const app = getAppById('pentatonictarget');
-  const todayKey = toLocalDateKey(now);
-  const obj = safeParseJson(raw);
-  if (!obj) return emptyTelemetry('pentatonictarget');
-
-  const dateKeys = new Set<string>();
-  const recentSessions: UnifiedSession[] = [];
-  let completedRoutines = 0;
-  let peakBpm = 0;
-
-  if (typeof obj.lastPracticeDate === 'string') {
-    const k = toLocalDateKey(obj.lastPracticeDate);
-    if (k) dateKeys.add(k);
-  }
-
-  if (obj.records && typeof obj.records === 'object' && !Array.isArray(obj.records)) {
-    for (const [routineId, val] of Object.entries(obj.records as Record<string, unknown>)) {
-      if (!val || typeof val !== 'object') continue;
-      const rec = val as Record<string, unknown>;
-      const count = isFinitePositive(rec.completedCount) ? rec.completedCount : 0;
-      if (count > 0) {
-        completedRoutines += 1;
-      }
-      const bpm = isFinitePositive(rec.bestBpm) ? rec.bestBpm : 0;
-      if (bpm > peakBpm) peakBpm = bpm;
-
-      const lastIso = typeof rec.lastPracticedIso === 'string' ? rec.lastPracticedIso : '';
-      const dateKey = lastIso ? toLocalDateKey(lastIso) : '';
-      if (dateKey && count > 0) dateKeys.add(dateKey);
-
-      if (count > 0 && lastIso) {
-        const ts = new Date(lastIso).getTime();
-        const totalRecMins = isFinitePositive(rec.totalMinutes) ? rec.totalMinutes : 10;
-        recentSessions.push({
-          id: `pentatonictarget-${routineId}-${ts}`,
-          appId: 'pentatonictarget',
-          appName: app.name,
-          accentHex: app.accentHex,
-          label: `${routineId} (${count}×)`,
-          timestampMs: Number.isFinite(ts) ? ts : 0,
-          dateKey,
-          durationMinutes: Math.max(1, Math.round(totalRecMins / Math.max(1, count))),
-          peakBpm: Math.round(bpm),
-        });
-      }
-    }
-  }
-
-  const totalMinutes = isFinitePositive(obj.totalMinutes) ? obj.totalMinutes : 0;
-  const totalSessions = isFinitePositive(obj.totalSessions)
-    ? obj.totalSessions
-    : recentSessions.length;
-
-  return finalizeTelemetry(
-    'pentatonictarget',
-    {
-      hasData: true,
-      totalMinutes,
-      totalSessions,
-      completedRoutines,
-      peakBpm,
-      dateKeys,
-      recentSessions,
-    },
-    todayKey
-  );
 }
 
 export function computeUnifiedStreak(dateKeys: Set<string>, now = new Date()): number {
@@ -467,21 +671,19 @@ export function recommendNextApp(
 
   let best = telemetries[0];
   let bestScore = -Infinity;
-  let bestReason = 'Start with a focused 10-minute session to anchor today’s guitar practice.';
+  let bestReason = 'Start with a focused lesson to anchor today’s guitar practice.';
 
   for (const t of telemetries) {
     const app = getAppById(t.appId);
-    const completionRatio = t.totalRoutines > 0 ? t.completedRoutines / t.totalRoutines : 0;
+    const completionRatio = t.totalLessons > 0 ? t.completedLessons / t.totalLessons : 0;
+    const isStarted = t.completedLessons > 0 || t.totalSessions > 0;
 
     let score = 0;
-    // Strongly prioritize unstarted studios
-    if (t.totalSessions === 0) {
+    if (!isStarted) {
       score += 120;
     }
-    // Favor lowest completion ratio
     score += (1 - completionRatio) * 50;
 
-    // Favor stalest last-practiced date
     if (!t.lastPracticedDateKey) {
       score += 35;
     } else {
@@ -489,7 +691,6 @@ export function recommendNextApp(
       score += Math.min(40, daysAgo * 6);
     }
 
-    // Penalize studios already hit today when others are still untouched today
     if (t.practicedToday && hasAnyUnpracticedToday) {
       score -= 60;
     }
@@ -498,17 +699,17 @@ export function recommendNextApp(
       bestScore = score;
       best = t;
 
-      if (t.totalSessions === 0) {
-        bestReason = `You haven't logged a session in ${app.name} yet — a 10-minute ${app.discipline.toLowerCase()} block unlocks balanced growth.`;
+      if (!isStarted) {
+        bestReason = `You haven't mastered any lessons in ${app.name} yet — a quick ${app.discipline.toLowerCase()} drill unlocks balanced growth.`;
       } else if (t.lastPracticedDateKey) {
         const daysAgo = Math.max(0, diffCalendarDays(t.lastPracticedDateKey, todayKey));
         if (daysAgo >= 2) {
-          bestReason = `${app.discipline} hasn't been hit in ${daysAgo} days (${t.completedRoutines}/${t.totalRoutines} routines completed).`;
+          bestReason = `${app.discipline} hasn't been hit in ${daysAgo} days (${t.completedLessons}/${t.totalLessons} lessons mastered).`;
         } else {
-          bestReason = `Lowest mastery gap right now: ${app.name} is at ${Math.round(completionRatio * 100)}% (${t.completedRoutines}/${t.totalRoutines} routines).`;
+          bestReason = `Lowest mastery gap right now: ${app.name} is at ${Math.round(completionRatio * 100)}% (${t.completedLessons}/${t.totalLessons} lessons).`;
         }
       } else {
-        bestReason = `${app.name} offers the highest leverage next 10-minute block (${t.completedRoutines}/${t.totalRoutines} routines).`;
+        bestReason = `${app.name} offers the highest leverage next drill (${t.completedLessons}/${t.totalLessons} lessons mastered).`;
       }
     }
   }
@@ -523,26 +724,23 @@ export function aggregateAllProgress(
   storage: StorageLike,
   now = new Date()
 ): UnifiedDashboardStats {
-  const apps: AppTelemetry[] = [
-    parseThumbForge(storage.getItem(getAppById('thumbforge').storageKey), now),
-    parseFunkPocket(storage.getItem(getAppById('funkpocket').storageKey), now),
-    parseFlatpickForge(storage.getItem(getAppById('flatpickforge').storageKey), now),
-    parsePentatonicTarget(storage.getItem(getAppById('pentatonictarget').storageKey), now),
-  ];
+  const apps: AppTelemetry[] = PRACTICE_APPS.map((app) =>
+    parseStudioProgress(app.id, storage.getItem(app.storageKey), now)
+  );
 
   const allDateKeys = new Set<string>();
   const allSessions: UnifiedSession[] = [];
   let totalMinutes = 0;
   let totalSessions = 0;
-  let completedRoutines = 0;
-  let totalRoutines = 0;
+  let completedLessons = 0;
+  let totalLessons = 0;
   const practicedTodayIds: AppId[] = [];
 
   for (const t of apps) {
     totalMinutes += t.totalMinutes;
     totalSessions += t.totalSessions;
-    completedRoutines += t.completedRoutines;
-    totalRoutines += t.totalRoutines;
+    completedLessons += t.completedLessons;
+    totalLessons += t.totalLessons;
     if (t.practicedToday) {
       practicedTodayIds.push(t.appId);
     }
@@ -559,12 +757,85 @@ export function aggregateAllProgress(
     totalMinutes,
     totalSessions,
     unifiedStreakDays: computeUnifiedStreak(allDateKeys, now),
-    completedRoutines,
-    totalRoutines,
+    completedLessons,
+    totalLessons,
     recentSessions: allSessions.slice(0, 40),
     recommendation: recommendNextApp(apps, now),
     practicedTodayIds,
   };
+}
+
+export function detectSingleStudioAppId(obj: Record<string, unknown>): AppId | null {
+  if (typeof obj.appId === 'string' && VALID_APP_IDS.includes(obj.appId as AppId)) {
+    return obj.appId as AppId;
+  }
+
+  // Unique schema markers
+  if (obj.preferences && typeof obj.preferences === 'object') {
+    return 'flatpickforge';
+  }
+  if (obj.version === 1 && obj.records && typeof obj.records === 'object') {
+    return 'pentatonictarget';
+  }
+  if (obj.routines && typeof obj.routines === 'object') {
+    return 'thumbforge';
+  }
+
+  // Lesson ID prefix/casing heuristics
+  const candidateIds: string[] = [];
+  for (const key of ['completedLessonIds', 'favoriteLessonIds', 'completedRoutineIds', 'favoriteRoutineIds', 'favorites']) {
+    const arr = obj[key];
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (typeof item === 'string') candidateIds.push(item);
+      }
+    }
+  }
+  if (obj.personalBests && typeof obj.personalBests === 'object' && !Array.isArray(obj.personalBests)) {
+    candidateIds.push(...Object.keys(obj.personalBests as Record<string, unknown>));
+  }
+  if (Array.isArray(obj.sessions)) {
+    for (const s of obj.sessions) {
+      if (!s || typeof s !== 'object') continue;
+      const rec = s as Record<string, unknown>;
+      if (typeof rec.lessonId === 'string') candidateIds.push(rec.lessonId);
+      else if (typeof rec.routineId === 'string') candidateIds.push(rec.routineId);
+    }
+  }
+
+  const votes: Record<AppId, number> = {
+    thumbforge: 0,
+    funkpocket: 0,
+    flatpickforge: 0,
+    pentatonictarget: 0,
+  };
+
+  for (const id of candidateIds) {
+    if (/-s[1-4]$/.test(id) || /^(bc|sy|tp|pb|pr|wm)-/.test(id)) {
+      votes.thumbforge += 1;
+    } else if (/^(PE|CF|IG|SR|HS|SY)-/.test(id)) {
+      votes.funkpocket += 1;
+    } else if (/^(CP|FP|BV|FT|RL|PR)-/.test(id)) {
+      votes.flatpickforge += 1;
+    } else if (/^(CT|AP|CH|HY|HN|PH)-/.test(id)) {
+      votes.pentatonictarget += 1;
+    }
+  }
+
+  let bestApp: AppId | null = null;
+  let bestCount = 0;
+  for (const appId of VALID_APP_IDS) {
+    if (votes[appId] > bestCount) {
+      bestCount = votes[appId];
+      bestApp = appId;
+    }
+  }
+
+  if (bestApp) return bestApp;
+  if (obj.version === 1 && !obj.bundleType) {
+    return 'pentatonictarget';
+  }
+  return null;
 }
 
 export function exportUnifiedBackup(storage: StorageLike, hubState: HubState): string {
@@ -592,33 +863,114 @@ export function exportUnifiedBackup(storage: StorageLike, hubState: HubState): s
 
 export function importUnifiedBackup(
   storage: StorageLike,
-  jsonText: string
-): { restoredApps: AppId[]; restoredHub: HubState | null } {
+  jsonText: string,
+  mode: ImportMode = 'merge',
+  now = new Date()
+): ImportBackupResult {
   const parsed: unknown = JSON.parse(jsonText);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Invalid backup file: expected a JSON object.');
   }
-  const bundle = parsed as Record<string, unknown>;
-  if (bundle.bundleType !== 'guitar-practice-hub-backup' || bundle.version !== 1) {
-    throw new Error('Unrecognized backup format (expected Guitar Practice Hub v1 backup).');
-  }
+  const obj = parsed as Record<string, unknown>;
+  const deltas: StudioImportDelta[] = [];
 
-  const restoredApps: AppId[] = [];
-  if (bundle.apps && typeof bundle.apps === 'object' && !Array.isArray(bundle.apps)) {
-    const appsObj = bundle.apps as Record<string, unknown>;
-    for (const app of PRACTICE_APPS) {
-      if (appsObj[app.id] && typeof appsObj[app.id] === 'object') {
-        storage.setItem(app.storageKey, JSON.stringify(appsObj[app.id]));
-        restoredApps.push(app.id);
+  const isUnified = obj.bundleType === 'guitar-practice-hub-backup' && obj.version === 1;
+
+  if (isUnified) {
+    if (obj.apps && typeof obj.apps === 'object' && !Array.isArray(obj.apps)) {
+      const appsObj = obj.apps as Record<string, unknown>;
+      for (const app of PRACTICE_APPS) {
+        const incomingRaw = appsObj[app.id];
+        if (!incomingRaw || typeof incomingRaw !== 'object' || Array.isArray(incomingRaw)) {
+          continue;
+        }
+        const incomingObj = incomingRaw as Record<string, unknown>;
+        if (mode === 'replace') {
+          const normalized = normalizeStudioPayload(app.id, incomingObj);
+          storage.setItem(app.storageKey, JSON.stringify(toSerializableStudioPayload(app.id, normalized)));
+          deltas.push({
+            appId: app.id,
+            addedCompleted: normalized.completedLessonIds.length,
+            addedSessions: normalized.sessions.length,
+            improvedBests: 0,
+            totalCompleted: normalized.completedLessonIds.length,
+            mode: 'replace',
+          });
+        } else {
+          const existingObj = safeParseJson(storage.getItem(app.storageKey));
+          const { merged, delta } = mergeNormalizedStudioPayload(app.id, existingObj, incomingObj);
+          storage.setItem(app.storageKey, JSON.stringify(toSerializableStudioPayload(app.id, merged)));
+          deltas.push(delta);
+        }
       }
     }
+
+    let restoredHub: HubState | null = null;
+    if (obj.hubState && typeof obj.hubState === 'object') {
+      const incomingHub = validateHubState(obj.hubState, now);
+      if (mode === 'replace') {
+        restoredHub = incomingHub;
+      } else {
+        const existingHubRaw = safeParseJson(storage.getItem(HUB_STORAGE_KEY));
+        const existingHub = existingHubRaw ? validateHubState(existingHubRaw, now) : incomingHub;
+        const todayKey = toLocalDateKey(now);
+        const existingChecked =
+          existingHub.manualCheckedToday.dateKey === todayKey
+            ? existingHub.manualCheckedToday.appIds
+            : [];
+        const incomingChecked =
+          incomingHub.manualCheckedToday.dateKey === todayKey
+            ? incomingHub.manualCheckedToday.appIds
+            : [];
+        restoredHub = {
+          version: 1,
+          launchMode: existingHub.launchMode,
+          dailyStack:
+            existingHub.dailyStack.length > 0 ? existingHub.dailyStack : incomingHub.dailyStack,
+          manualCheckedToday: {
+            dateKey: todayKey,
+            appIds: Array.from(new Set([...existingChecked, ...incomingChecked])),
+          },
+        };
+      }
+      storage.setItem(HUB_STORAGE_KEY, JSON.stringify(restoredHub));
+    }
+
+    return { sourceKind: 'unified-hub', deltas, restoredHub };
   }
 
-  let restoredHub: HubState | null = null;
-  if (bundle.hubState && typeof bundle.hubState === 'object') {
-    restoredHub = validateHubState(bundle.hubState);
-    storage.setItem(HUB_STORAGE_KEY, JSON.stringify(restoredHub));
+  // Fallback: single-studio JSON export
+  const detectedAppId = detectSingleStudioAppId(obj);
+  if (!detectedAppId) {
+    throw new Error(
+      'Unrecognized backup format. Expected a Guitar Practice Hub backup or an export from ThumbForge, FunkPocket, FlatpickForge, or PentatonicTarget.'
+    );
   }
 
-  return { restoredApps, restoredHub };
+  const app = getAppById(detectedAppId);
+  if (mode === 'replace') {
+    const normalized = normalizeStudioPayload(detectedAppId, obj);
+    storage.setItem(
+      app.storageKey,
+      JSON.stringify(toSerializableStudioPayload(detectedAppId, normalized))
+    );
+    deltas.push({
+      appId: detectedAppId,
+      addedCompleted: normalized.completedLessonIds.length,
+      addedSessions: normalized.sessions.length,
+      improvedBests: 0,
+      totalCompleted: normalized.completedLessonIds.length,
+      mode: 'replace',
+    });
+  } else {
+    const existingObj = safeParseJson(storage.getItem(app.storageKey));
+    const { merged, delta } = mergeNormalizedStudioPayload(detectedAppId, existingObj, obj);
+    storage.setItem(
+      app.storageKey,
+      JSON.stringify(toSerializableStudioPayload(detectedAppId, merged))
+    );
+    deltas.push(delta);
+  }
+
+  return { sourceKind: 'single-studio', deltas, restoredHub: null };
 }

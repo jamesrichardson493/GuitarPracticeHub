@@ -53,8 +53,8 @@ export function DashboardView({
 }: DashboardViewProps) {
   const recommendedApp = getAppById(stats.recommendation.appId);
   const masteryPct =
-    stats.totalRoutines > 0
-      ? Math.round((stats.completedRoutines / stats.totalRoutines) * 100)
+    stats.totalLessons > 0
+      ? Math.round((stats.completedLessons / stats.totalLessons) * 100)
       : 0;
 
   return (
@@ -120,8 +120,8 @@ export function DashboardView({
             <Trophy className="h-4 w-4 text-sky-400" />
           </div>
           <p className="tabular-nums mt-2 text-2xl font-bold text-stone-100 sm:text-3xl">
-            {stats.completedRoutines}
-            <span className="text-base font-medium text-stone-500"> / {stats.totalRoutines}</span>
+            {stats.completedLessons}
+            <span className="text-base font-medium text-stone-500"> / {stats.totalLessons}</span>
           </p>
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-stone-800">
             <div
@@ -197,8 +197,8 @@ export function DashboardView({
           {PRACTICE_APPS.map((app) => {
             const telemetry = stats.apps.find((a) => a.appId === app.id)!;
             const completionPct =
-              app.totalRoutines > 0
-                ? Math.round((telemetry.completedRoutines / app.totalRoutines) * 100)
+              app.totalLessons > 0
+                ? Math.round((telemetry.completedLessons / app.totalLessons) * 100)
                 : 0;
             const resolvedUrl = resolveAppUrl(app, launchMode, hostname);
 
@@ -268,9 +268,9 @@ export function DashboardView({
                   {/* Progress Bar */}
                   <div className="mt-4 space-y-1.5">
                     <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-stone-400">Routine Mastery</span>
+                      <span className="font-medium text-stone-400">Lessons Mastered</span>
                       <span className="tabular-nums font-mono text-stone-200">
-                        {telemetry.completedRoutines}/{app.totalRoutines} ({completionPct}%)
+                        {telemetry.completedLessons}/{app.totalLessons} ({completionPct}%)
                       </span>
                     </div>
                     <div className="h-2 w-full overflow-hidden rounded-full bg-stone-900">

@@ -1,7 +1,7 @@
 import { CheckCircle2, Clock, Database, Download, Upload } from 'lucide-react';
 import { useRef, useState, type ChangeEvent } from 'react';
 import { PRACTICE_APPS, getAppById } from '../config/apps';
-import type { HubState, UnifiedDashboardStats } from '../types/hub';
+import type { HubState, ImportMode, StudioImportDelta, UnifiedDashboardStats } from '../types/hub';
 import { exportUnifiedBackup, importUnifiedBackup, toLocalDateKey } from '../utils/aggregator';
 
 interface ActivityBackupViewProps {
@@ -38,9 +38,11 @@ export function ActivityBackupView({
   onAfterImport,
 }: ActivityBackupViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importMode, setImportMode] = useState<ImportMode>('merge');
   const [statusMessage, setStatusMessage] = useState<{
     kind: 'success' | 'error';
     text: string;
+    deltas?: StudioImportDelta[];
   } | null>(null);
 
   const handleExport = () => {
@@ -63,15 +65,18 @@ export function ActivityBackupView({
     if (!file) return;
     try {
       const text = await file.text();
-      const { restoredApps, restoredHub } = importUnifiedBackup(window.localStorage, text);
-      onAfterImport(restoredHub);
-      const appNames = restoredApps.map((id) => getAppById(id).name).join(', ');
+      const result = importUnifiedBackup(window.localStorage, text, importMode);
+      onAfterImport(result.restoredHub);
+      const label =
+        result.sourceKind === 'unified-hub' ? 'Unified Hub backup' : 'Single-studio backup';
+      const verb = importMode === 'merge' ? 'Merged' : 'Replaced from';
       setStatusMessage({
         kind: 'success',
         text:
-          restoredApps.length > 0
-            ? `Backup restored for: ${appNames}.`
-            : 'Hub settings restored (no individual studio payloads present in file).',
+          result.deltas.length > 0
+            ? `${verb} ${label} (${result.deltas.length} ${result.deltas.length === 1 ? 'studio' : 'studios'} updated).`
+            : `${verb} ${label} (hub settings updated).`,
+        deltas: result.deltas,
       });
     } catch (err) {
       setStatusMessage({
@@ -164,8 +169,40 @@ export function ActivityBackupView({
           <div className="flex-1">
             <h3 className="text-lg font-semibold text-stone-100">Unified Backup &amp; Restore</h3>
             <p className="mt-1 text-sm text-stone-400">
-              Export or restore all four studios&apos; localStorage progress plus your hub stack in
-              one portable JSON file.
+              Export all four studios&apos; progress plus your hub stack in one JSON file. On
+              import, choose either a <strong>Unified Hub Backup</strong> or any{' '}
+              <strong>individual studio&apos;s JSON export</strong> (ThumbForge, FunkPocket,
+              FlatpickForge, or PentatonicTarget).
+            </p>
+
+            <div className="mt-4 inline-flex flex-wrap items-center gap-1 rounded-xl border border-stone-800 bg-stone-900/70 p-1">
+              <button
+                type="button"
+                onClick={() => setImportMode('merge')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  importMode === 'merge'
+                    ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-500/40'
+                    : 'text-stone-400 hover:text-stone-200'
+                }`}
+              >
+                Smart Merge (Recommended)
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportMode('replace')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  importMode === 'replace'
+                    ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-500/40'
+                    : 'text-stone-400 hover:text-stone-200'
+                }`}
+              >
+                Replace All
+              </button>
+            </div>
+            <p className="mt-2 text-xs text-stone-500">
+              {importMode === 'merge'
+                ? 'Combines mastered lessons, favorites, best BPMs, and unique sessions across devices without overwriting or duplicating practice time.'
+                : 'Overwrites local browser data for each studio included in the backup file.'}
             </p>
 
             <div className="mt-4 flex flex-wrap gap-2">
@@ -208,7 +245,7 @@ export function ActivityBackupView({
                 className="inline-flex items-center gap-2 rounded-xl border border-stone-700 bg-stone-900 px-4 py-2 text-sm font-medium text-stone-200 transition hover:border-stone-600 hover:bg-stone-800"
               >
                 <Upload className="h-4 w-4" />
-                Import Unified Backup (.json)
+                {importMode === 'merge' ? 'Import & Smart-Merge (.json)' : 'Import & Replace (.json)'}
               </button>
 
               <input
@@ -222,14 +259,31 @@ export function ActivityBackupView({
 
             {statusMessage && (
               <div
-                className={`mt-4 inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium ${
+                className={`mt-4 space-y-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
                   statusMessage.kind === 'success'
                     ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
                     : 'border-red-500/35 bg-red-500/10 text-red-200'
                 }`}
               >
-                {statusMessage.kind === 'success' && <CheckCircle2 className="h-3.5 w-3.5" />}
-                {statusMessage.text}
+                <div className="inline-flex items-center gap-2">
+                  {statusMessage.kind === 'success' && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
+                  <span>{statusMessage.text}</span>
+                </div>
+                {statusMessage.deltas && statusMessage.deltas.length > 0 && (
+                  <ul className="space-y-1 pl-5 font-mono text-[11px] text-emerald-100/90">
+                    {statusMessage.deltas.map((d) => {
+                      const app = getAppById(d.appId);
+                      return (
+                        <li key={d.appId}>
+                          <span style={{ color: app.accentHex }}>{app.name}:</span>{' '}
+                          {d.mode === 'merge'
+                            ? `${d.totalCompleted} mastered (+${d.addedCompleted} new, +${d.addedSessions} sessions, ${d.improvedBests} PB improved)`
+                            : `replaced with ${d.totalCompleted} mastered, ${d.addedSessions} sessions`}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
               </div>
             )}
           </div>

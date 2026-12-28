@@ -1,5 +1,5 @@
-import { Clock, Guitar, Layers, LayoutGrid, RefreshCw } from 'lucide-react';
-import { TOTAL_SUITE_ROUTINES } from '../config/apps';
+import { Clock, Database, Guitar, Layers, LayoutGrid, RefreshCw } from 'lucide-react';
+import { TOTAL_SUITE_LESSONS } from '../config/apps';
 import type { HubView, LaunchMode } from '../types/hub';
 
 interface TopBarProps {
@@ -45,7 +45,7 @@ export function TopBar({
               Guitar Practice Hub
             </h1>
             <p className="font-mono text-[11px] uppercase tracking-[0.14em] text-stone-400">
-              4 Studios · {TOTAL_SUITE_ROUTINES} Routines
+              4 Studios · {TOTAL_SUITE_LESSONS} Lessons
             </p>
           </div>
         </button>
@@ -104,6 +104,16 @@ export function TopBar({
               </option>
             </select>
           </div>
+
+          <button
+            type="button"
+            onClick={() => onSelectView('activity')}
+            className="hidden items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:border-amber-400/60 hover:bg-amber-500/20 lg:inline-flex"
+            title="Export or Smart-Merge JSON backup"
+          >
+            <Database className="h-3.5 w-3.5" />
+            <span>Backup / Merge</span>
+          </button>
 
           <button
             type="button"

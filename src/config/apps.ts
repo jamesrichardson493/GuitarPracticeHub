@@ -7,8 +7,8 @@ export const PRACTICE_APPS: PracticeAppConfig[] = [
     discipline: 'Thumb Independence',
     tagline: 'Fingerstyle thumbpick independence studio with dual-voice playable tablature.',
     storageKey: 'thumbforge_progress_v1',
-    totalRoutines: 30,
-    totalExercises: 120,
+    totalModules: 30,
+    totalLessons: 120,
     pillars: [
       'Boom-Chick',
       'Syncopation',
@@ -31,8 +31,8 @@ export const PRACTICE_APPS: PracticeAppConfig[] = [
     discipline: 'Rhythm Development',
     tagline: '16th-note funk rhythm guitar studio with percussive chucks and Groove Lab.',
     storageKey: 'funkpocket_progress_v1',
-    totalRoutines: 30,
-    totalExercises: 120,
+    totalModules: 30,
+    totalLessons: 120,
     pillars: [
       '16th-Note Engine',
       'Classic Pockets',
@@ -53,10 +53,10 @@ export const PRACTICE_APPS: PracticeAppConfig[] = [
     id: 'flatpickforge',
     name: 'FlatpickForge',
     discipline: 'Flatpicking',
-    tagline: 'High-signal bluegrass flatpicking and crosspicking routines built for speed.',
+    tagline: 'High-signal bluegrass flatpicking and crosspicking lessons built for speed.',
     storageKey: 'flatpick-forge-progress-v1',
-    totalRoutines: 24,
-    totalExercises: 96,
+    totalModules: 24,
+    totalLessons: 96,
     pillars: [
       'Crosspicking',
       'Flatpicking Speed',
@@ -79,8 +79,8 @@ export const PRACTICE_APPS: PracticeAppConfig[] = [
     discipline: 'Pentatonic Practice',
     tagline: 'Chord-tone lead guitar studio across E, A, C, G, and D with live drone.',
     storageKey: 'pentatonic-target-progress-v1',
-    totalRoutines: 24,
-    totalExercises: 96,
+    totalModules: 24,
+    totalLessons: 96,
     pillars: [
       'Chord-Tone Anchors',
       'Approaches & Bends',
@@ -99,13 +99,13 @@ export const PRACTICE_APPS: PracticeAppConfig[] = [
   },
 ];
 
-export const TOTAL_SUITE_ROUTINES = PRACTICE_APPS.reduce(
-  (sum, app) => sum + app.totalRoutines,
+export const TOTAL_SUITE_MODULES = PRACTICE_APPS.reduce(
+  (sum, app) => sum + app.totalModules,
   0
 );
 
-export const TOTAL_SUITE_EXERCISES = PRACTICE_APPS.reduce(
-  (sum, app) => sum + app.totalExercises,
+export const TOTAL_SUITE_LESSONS = PRACTICE_APPS.reduce(
+  (sum, app) => sum + app.totalLessons,
   0
 );
 
@@ -135,7 +135,6 @@ export function isSameOriginLaunch(mode: LaunchMode, hostname: string): boolean 
   if (mode === 'github-pages') {
     return hostname.trim().toLowerCase() === 'jamesrichardson493.github.io';
   }
-  // auto mode: mounted under /apps/<slug>/ on localhost, or same-origin Pages live
   return isLocalHostname(hostname) || hostname.trim().toLowerCase() === 'jamesrichardson493.github.io';
 }
 
@@ -150,7 +149,6 @@ export function resolveAppUrl(
   if (mode === 'local-dev') {
     return app.localDevUrl;
   }
-  // auto
   if (isLocalHostname(hostname)) {
     return app.localMountPath;
   }

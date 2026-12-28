@@ -1,18 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
   PRACTICE_APPS,
-  TOTAL_SUITE_EXERCISES,
-  TOTAL_SUITE_ROUTINES,
+  TOTAL_SUITE_LESSONS,
+  TOTAL_SUITE_MODULES,
   getAppById,
   isSameOriginLaunch,
   resolveAppUrl,
 } from './apps';
 
 describe('practice app registry', () => {
-  it('registers all four studios with unique storage keys summing to 108 routines / 432 exercises', () => {
+  it('registers all four studios with unique storage keys summing to 108 modules / 432 lessons', () => {
     expect(PRACTICE_APPS).toHaveLength(4);
-    expect(TOTAL_SUITE_ROUTINES).toBe(108);
-    expect(TOTAL_SUITE_EXERCISES).toBe(432);
+    expect(TOTAL_SUITE_MODULES).toBe(108);
+    expect(TOTAL_SUITE_LESSONS).toBe(432);
 
     const storageKeys = new Set(PRACTICE_APPS.map((a) => a.storageKey));
     expect(storageKeys.size).toBe(4);
